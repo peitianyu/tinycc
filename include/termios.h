@@ -24,6 +24,8 @@ struct termios {
     tcflag_t c_cflag;
     tcflag_t c_lflag;
     cc_t     c_cc[NCCS];
+    speed_t  c_ispeed;   /* input baud rate */
+    speed_t  c_ospeed;   /* output baud rate */
 };
 
 /* ─── c_iflag ─── */
@@ -64,6 +66,7 @@ struct termios {
 #define PARODD  0x0200
 #define HUPCL   0x0400
 #define CLOCAL  0x0800
+#define CRTSCTS 0x80000000  /* hardware flow control (RTS/CTS) */
 
 /* ─── c_lflag ─── */
 #define ISIG    0x0001
@@ -99,6 +102,12 @@ struct termios {
 #define TCOFLUSH  1
 #define TCIOFLUSH 2
 
+/* ─── tcflow action ─── */
+#define TCOOFF 0
+#define TCOON  1
+#define TCIOFF 2
+#define TCION  3
+
 /* ─── baud ─── */
 #define B0      0
 #define B50     50
@@ -124,6 +133,8 @@ int    tcgetattr(int fd, struct termios *t);
 int    tcsetattr(int fd, int action, const struct termios *t);
 void   cfmakeraw(struct termios *t);
 int    tcflush(int fd, int queue_selector);
+int    tcdrain(int fd);
+int    tcflow(int fd, int action);
 speed_t cfgetispeed(const struct termios *t);
 speed_t cfgetospeed(const struct termios *t);
 int    cfsetispeed(struct termios *t, speed_t speed);

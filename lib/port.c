@@ -161,6 +161,7 @@ int open(const char *pathname, int flags, ...) {
         mode = va_arg(ap, int);
         va_end(ap);
     }
+    /* Map POSIX /dev/tty* → Windows device names */
     if (strcmp(pathname, "/dev/tty") == 0) {
         HANDLE h = CreateFileA("CONOUT$", GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -168,6 +169,23 @@ int open(const char *pathname, int flags, ...) {
         int fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
         if (fd < 0) { CloseHandle(h); return fd; }
         return fd;
+    }
+    /* Map /dev/ttyS<N> → COM<N+1>  (e.g. /dev/ttyS0 → COM1, /dev/ttyS1 → COM2) */
+    if (strncmp(pathname, "/dev/ttyS", 9) == 0) {
+        int n = atoi(pathname + 9);
+        if (n >= 0 && n < 256) {
+            char comname[16];
+            sprintf(comname, "\\\\.\\COM%d", n + 1);
+            DWORD access = 0;
+            if (flags & O_RDWR) access = GENERIC_READ | GENERIC_WRITE;
+            else if (flags & O_WRONLY) access = GENERIC_WRITE;
+            else access = GENERIC_READ;
+            HANDLE h = CreateFileA(comname, access, 0, NULL, OPEN_EXISTING, 0, NULL);
+            if (h == INVALID_HANDLE_VALUE) { errno = ENOENT; return -1; }
+            int fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
+            if (fd < 0) { CloseHandle(h); return fd; }
+            return fd;
+        }
     }
     return _open(pathname, flags, mode);
 }
@@ -200,13 +218,49 @@ int tcgetattr(int fd, struct termios *t) {
 
     /* sensible defaults */
     t->c_cflag = CS8 | CREAD;
+    t->c_ispeed = B115200; t->c_ospeed = B115200;
     t->c_cc[VMIN] = 1; t->c_cc[VTIME] = 0; t->c_cc[VEOF] = 4;
 
     DWORD m;
     if (!GetConsoleMode(h, &m)) {
-        /* not a console — try serial port, then char device */
-        DCB dcb;
-        if (GetCommState(h, &dcb)) return 0;
+        /* ── Not a console: try serial port ── */
+        DCB dcb; COMMTIMEOUTS cto;
+        if (GetCommState(h, &dcb)) {
+            /* Map Windows DCB → POSIX termios */
+            t->c_cflag |= CREAD | CLOCAL;
+            /* Baud rate */
+            if (dcb.BaudRate) { t->c_ispeed = dcb.BaudRate; t->c_ospeed = dcb.BaudRate; }
+            /* Data bits: DCB.ByteSize → CS5/CS6/CS7/CS8 */
+            switch (dcb.ByteSize) {
+            case 5: t->c_cflag |= CS5; break;
+            case 6: t->c_cflag |= CS6; break;
+            case 7: t->c_cflag |= CS7; break;
+            default: t->c_cflag |= CS8; break;
+            }
+            /* Stop bits */
+            if (dcb.StopBits == TWOSTOPBITS) t->c_cflag |= CSTOPB;
+            else if (dcb.StopBits == ONE5STOPBITS) t->c_cflag |= CSTOPB;
+            /* Parity */
+            if (dcb.Parity == ODDPARITY)      t->c_cflag |= PARENB | PARODD;
+            else if (dcb.Parity == EVENPARITY) t->c_cflag |= PARENB;
+            else if (dcb.Parity == MARKPARITY) t->c_cflag |= PARENB | PARODD;
+            else if (dcb.Parity == SPACEPARITY) t->c_cflag |= PARENB;
+            /* Hardware flow control */
+            if (dcb.fOutxCtsFlow || dcb.fRtsControl == RTS_CONTROL_HANDSHAKE)
+                t->c_cflag |= CRTSCTS;
+            /* Read timeouts → VMIN/VTIME */
+            if (GetCommTimeouts(h, &cto)) {
+                if (cto.ReadIntervalTimeout == MAXDWORD && cto.ReadTotalTimeoutConstant == 0
+                    && cto.ReadTotalTimeoutMultiplier == 0)
+                    { t->c_cc[VMIN] = 1; t->c_cc[VTIME] = 0; }
+                else if (cto.ReadIntervalTimeout == MAXDWORD)
+                    { t->c_cc[VMIN] = 0; t->c_cc[VTIME] = (unsigned char)(cto.ReadTotalTimeoutConstant / 100); }
+                else
+                    { t->c_cc[VMIN] = 1; t->c_cc[VTIME] = (unsigned char)(cto.ReadIntervalTimeout / 100); }
+            }
+            return 0;
+        }
+        /* Not console, not serial — still return 0 for char devices (NUL, CON, etc.) */
         if (GetFileType(h) == FILE_TYPE_CHAR) return 0;
         errno = ENOTTY;
         return -1;
@@ -236,7 +290,59 @@ int tcsetattr(int fd, int action, const struct termios *t) {
     WINBOOL hasOutput = GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &outmode);
 
     if (!hasInput && !hasOutput) {
-        /* Not a real console environment — just return success */
+        /* ── Not a console: try serial port ── */
+        DCB dcb;
+        HANDLE h = f2h(fd);
+        if (h != INVALID_HANDLE_VALUE && GetCommState(h, &dcb)) {
+            /* Map POSIX termios → Windows DCB */
+            /* Baud rate: use c_ispeed or c_ospeed */
+            speed_t speed = t->c_ispeed ? t->c_ispeed : (t->c_ospeed ? t->c_ospeed : B115200);
+            if (speed > 0) dcb.BaudRate = speed;
+            /* Data bits */
+            switch (t->c_cflag & CSIZE) {
+            case CS5: dcb.ByteSize = 5; break;
+            case CS6: dcb.ByteSize = 6; break;
+            case CS7: dcb.ByteSize = 7; break;
+            default:  dcb.ByteSize = 8; break;
+            }
+            /* Stop bits */
+            dcb.StopBits = (t->c_cflag & CSTOPB) ? TWOSTOPBITS : ONESTOPBIT;
+            /* Parity */
+            if (t->c_cflag & PARENB)
+                dcb.Parity = (t->c_cflag & PARODD) ? ODDPARITY : EVENPARITY;
+            else
+                dcb.Parity = NOPARITY;
+            /* Hardware flow control */
+            if (t->c_cflag & CRTSCTS) {
+                dcb.fOutxCtsFlow = 1;
+                dcb.fRtsControl = RTS_CONTROL_HANDSHAKE;
+            } else {
+                dcb.fOutxCtsFlow = 0;
+                dcb.fRtsControl = RTS_CONTROL_DISABLE;
+            }
+            dcb.fDtrControl = DTR_CONTROL_ENABLE;
+            /* Flush if requested */
+            if (action == TCSAFLUSH)
+                PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR);
+            if (!SetCommState(h, &dcb)) { errno = EINVAL; return -1; }
+            /* Apply read timeouts from VMIN/VTIME */
+            COMMTIMEOUTS cto;
+            memset(&cto, 0, sizeof(cto));
+            if (t->c_cc[VMIN] == 0 && t->c_cc[VTIME] > 0) {
+                cto.ReadIntervalTimeout = MAXDWORD;
+                cto.ReadTotalTimeoutConstant = (DWORD)t->c_cc[VTIME] * 100;
+            } else if (t->c_cc[VMIN] > 0 && t->c_cc[VTIME] > 0) {
+                cto.ReadIntervalTimeout = MAXDWORD;
+                cto.ReadTotalTimeoutMultiplier = MAXDWORD;
+                cto.ReadTotalTimeoutConstant = (DWORD)t->c_cc[VTIME] * 100;
+            } else {
+                cto.ReadIntervalTimeout = MAXDWORD;
+                cto.ReadTotalTimeoutMultiplier = MAXDWORD;
+            }
+            SetCommTimeouts(h, &cto);
+            return 0;
+        }
+        /* Not console, not serial — return success (e.g. pipe, file) */
         return 0;
     }
 
@@ -290,15 +396,49 @@ void cfmakeraw(struct termios *t) {
     t->c_cc[VMIN]=1; t->c_cc[VTIME]=0;
 }
 int tcflush(int fd, int qs) {
-    (void)qs; HANDLE h = f2h(fd);
+    HANDLE h = f2h(fd);
     if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
-    if (fd == 0) FlushConsoleInputBuffer(h);
+    DWORD flags = 0;
+    if (qs == TCIFLUSH || qs == TCIOFLUSH) flags |= PURGE_RXCLEAR;
+    if (qs == TCOFLUSH || qs == TCIOFLUSH) flags |= PURGE_TXCLEAR;
+    if (flags == 0) { errno = EINVAL; return -1; }
+    /* Try PurgeComm first (works for serial ports + console handles) */
+    if (PurgeComm(h, flags)) return 0;
+    /* Fallback: console input buffer uses FlushConsoleInputBuffer */
+    if (qs == TCIFLUSH || qs == TCIOFLUSH) FlushConsoleInputBuffer(h);
     return 0;
 }
-speed_t cfgetispeed(const struct termios *t) { (void)t; return B115200; }
-speed_t cfgetospeed(const struct termios *t) { (void)t; return B115200; }
-int cfsetispeed(struct termios *t, speed_t s) { (void)t; (void)s; return 0; }
-int cfsetospeed(struct termios *t, speed_t s) { (void)t; (void)s; return 0; }
+
+int tcdrain(int fd) {
+    HANDLE h = f2h(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    if (FlushFileBuffers(h)) return 0;
+    errno = ENOTTY;
+    return -1;
+}
+
+int tcflow(int fd, int action) {
+    HANDLE h = f2h(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+    /* Use EscapeCommFunction for serial port flow control */
+    switch (action) {
+    case TCOOFF: if (EscapeCommFunction(h, SETDTR)) return 0; break;
+    case TCOON:  if (EscapeCommFunction(h, CLRDTR)) return 0; break;
+    case TCIOFF: if (EscapeCommFunction(h, SETRTS)) return 0; break;
+    case TCION:  if (EscapeCommFunction(h, CLRRTS)) return 0; break;
+    default: errno = EINVAL; return -1;
+    }
+    /* Fallback: not a serial device, return success for console */
+    DWORD m;
+    if (GetConsoleMode(h, &m)) return 0;
+    errno = ENOTTY;
+    return -1;
+}
+
+speed_t cfgetispeed(const struct termios *t) { return t->c_ispeed; }
+speed_t cfgetospeed(const struct termios *t) { return t->c_ospeed; }
+int cfsetispeed(struct termios *t, speed_t s) { t->c_ispeed = s; return 0; }
+int cfsetospeed(struct termios *t, speed_t s) { t->c_ospeed = s; return 0; }
 
 /* =================================================================
  *  2.  FD_SET helpers / SELECT  for console + pipe
