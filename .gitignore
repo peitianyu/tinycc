@@ -34,6 +34,7 @@ tcc.1
 *.tcov
 tcc-doc.html
 tcc-doc.info
+doc/
 
 win32/doc
 win32/examples/libtcc_test.c

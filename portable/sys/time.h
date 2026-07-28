@@ -1,35 +1,13 @@
-/* portable/sys/time.h — POSIX struct timeval
- * Include with: -Iportable
- * Usage: #include <sys/time.h>  (standard, unchanged)
+/* portable/sys/time.h — POSIX struct timeval, timezone, gettimeofday
+ *
+ * TCC supports #include_next. chain to system <sys/time.h> which already 
+ * provides struct timeval, struct timezone, and gettimeofday.
+ * For non-TCC (GCC/MinGW), same chaining via #include_next.
  */
 
 #ifndef _PORTABLE_SYS_TIME_H
 #define _PORTABLE_SYS_TIME_H
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-#ifndef _TIMEVAL_DEFINED
-struct timeval {
-    long tv_sec;
-    long tv_usec;
-};
-#endif
-
-#ifndef _TIMEZONE_DEFINED
-struct timezone {
-    int tz_minuteswest;
-    int tz_dsttime;
-};
-#endif
-
-#ifndef _GETTIMEOFDAY_DEFINED
-int gettimeofday(struct timeval *__restrict__, void *__restrict__);
-#endif
-
-#ifdef __cplusplus
-}
-#endif
+#include_next <sys/time.h>
 
 #endif

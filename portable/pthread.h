@@ -17,10 +17,19 @@ extern "C" {
 /* avoid <windows.h> to prevent 0.9.28rc intrinsic link errors */
 typedef void *pthread_t;
 
-/* RTL_CRITICAL_SECTION is sizeof(void*) + 4*long on x86_64 (=40 bytes) */
-typedef struct { void *dummy[5]; } pthread_mutex_t;
+/* RTL_CRITICAL_SECTION:
+ *   x86:  24 bytes (6 * unsigned long)
+ *   x64:  40 bytes (5 * void*)
+ * We use dummy[7] to guarantee space for CS + a pointer-sized magic sentinel.
+ * The magic lives at dummy[6], safely beyond CRITICAL_SECTION's end on both archs. */
+typedef struct { void *dummy[7]; } pthread_mutex_t;
 
 #define PTHREAD_MUTEX_INITIALIZER {0}
+
+/* Internal: check if a mutex was zero-initialized (PTHREAD_MUTEX_INITIALIZER)
+ * and needs first-time initialization.  We store a sentinel in dummy[6]
+ * (safely after the CRITICAL_SECTION bytes) on init. */
+#define _PTHREAD_MUTEX_MAGIC ((void*)(intptr_t)0x504D5448504D5448ULL) /* "PMTHPMTH" */
 
 int pthread_create(pthread_t *thread, const void *attr,
                    void *(*start_routine)(void*), void *arg);

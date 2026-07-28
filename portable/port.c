@@ -79,10 +79,6 @@ void _aligned_free(void *p);
 # include "glob.h"
 # include "dirent.h"
 # include "sys/time.h"
-# include "time.h"
-# include "stdlib.h"
-# include "string.h"
-# include "stdio.h"
 # include "syslog.h"
 #endif
 
@@ -91,6 +87,12 @@ void _aligned_free(void *p);
 #endif
 #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+#ifndef DISABLE_NEWLINE_AUTO_RETURN
+#define DISABLE_NEWLINE_AUTO_RETURN 0x0008
+#endif
+#ifndef ENABLE_QUICK_EDIT_MODE
+#define ENABLE_QUICK_EDIT_MODE 0x0040
 #endif
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -104,51 +106,182 @@ static HANDLE f2h(int fd) {
     return (HANDLE)(INT_PTR)_get_osfhandle(fd);
 }
 
-/* =================================================================
- *  1.  TERMIOS  (tcgetattr, tcsetattr, cfmakeraw, tcflush)
- * ================================================================= */
-int tcgetattr(int fd, struct termios *t) {
-    HANDLE h; DWORD m;
-    if (!t) { errno = EFAULT; return -1; }
-    memset(t, 0, sizeof(*t));
-    h = f2h(fd);
-    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
-    if (fd == 0) {
-        if (!GetConsoleMode(h, &m)) { errno = ENOTTY; return -1; }
-        if (!(m & ENABLE_LINE_INPUT))  t->c_lflag &= ~ICANON; else t->c_lflag |= ICANON;
-        if (!(m & ENABLE_ECHO_INPUT))  t->c_lflag &= ~ECHO;   else t->c_lflag |= ECHO;
-        if  (m & ENABLE_PROCESSED_INPUT) t->c_lflag |= ISIG;
-        t->c_cc[VMIN]=1; t->c_cc[VTIME]=0; t->c_cc[VEOF]=4;
-        return 0;
-    }
-    if (fd == 1 || fd == 2) {
-        if (!GetConsoleMode(h, &m)) { errno = ENOTTY; return -1; }
-        t->c_oflag |= OPOST; return 0;
-    }
-    t->c_cc[VMIN]=1; t->c_cc[VTIME]=0; return 0;
+/* Terminal resize tracking for select-based polling.
+ * __port_select caches last known terminal size. On size change:
+ * 1. Sets _terminal_size.signaled flag
+ * 2. Writes to _portable_resize_pipe[1] if registered by termbox2
+ *
+ * This makes termbox2's wait_event receive a resize event.
+ */
+static struct { unsigned short row, col; int signaled; } _terminal_size = {0, 0, 0};
+static int _portable_resize_pipe = -1;
+
+/* termbox2 (or any code) calls this to register its resize pipe write end.
+ * __port_select will write a byte to this pipe when terminal resizes. */
+void _portable_resize_register_pipe(int write_fd) {
+    _portable_resize_pipe = write_fd;
 }
-int tcsetattr(int fd, int action, const struct termios *t) {
-    HANDLE h; DWORD m; (void)action;
-    if (!t) { errno = EFAULT; return -1; }
-    h = f2h(fd); if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
-    if (fd == 0) {
-        if (!GetConsoleMode(h, &m)) { errno = ENOTTY; return -1; }
-        m &= ~(ENABLE_LINE_INPUT|ENABLE_ECHO_INPUT|ENABLE_WINDOW_INPUT|ENABLE_MOUSE_INPUT);
-        m |= ENABLE_PROCESSED_INPUT;
-        if (t->c_lflag & ICANON) m |= ENABLE_LINE_INPUT;
-        if (t->c_lflag & ECHO)   m |= ENABLE_ECHO_INPUT;
-        m |= ENABLE_VIRTUAL_TERMINAL_INPUT;
-        if (!SetConsoleMode(h, m)) { errno = EINVAL; return -1; }
-        return 0;
-    }
-    if (fd == 1 || fd == 2) {
-        if (!GetConsoleMode(h, &m)) { errno = ENOTTY; return -1; }
-        m |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-        if (!SetConsoleMode(h, m)) { errno = EINVAL; return -1; }
-        return 0;
+
+int _portable_check_resize(void) {
+    CONSOLE_SCREEN_BUFFER_INFO bi;
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (GetConsoleScreenBufferInfo(h, &bi)) {
+        unsigned short col = (unsigned short)(bi.srWindow.Right - bi.srWindow.Left + 1);
+        unsigned short row = (unsigned short)(bi.srWindow.Bottom - bi.srWindow.Top + 1);
+        if (_terminal_size.row == 0) {
+            _terminal_size.row = row; _terminal_size.col = col;
+        } else if (col != _terminal_size.col || row != _terminal_size.row) {
+            _terminal_size.col = col; _terminal_size.row = row;
+            _terminal_size.signaled = 1;
+            /* Notify registered resize pipe (e.g. termbox2) */
+            if (_portable_resize_pipe >= 0) {
+                char sig = 1;
+                write(_portable_resize_pipe, &sig, 1);
+            }
+            return 1;
+        }
     }
     return 0;
 }
+
+/* Returns 1 if terminal resize was detected since last check, clears flag. */
+int _portable_resize_signaled(void) {
+    int r = _terminal_size.signaled;
+    _terminal_size.signaled = 0;
+    return r;
+}
+
+/* open() wrapper: translate /dev/tty to CON handle via CreateFileA.
+ * MSVCRT _open("CON") fails; use CreateFileA + _open_osfhandle instead. */
+int open(const char *pathname, int flags, ...) {
+    int mode = 0;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, int);
+        va_end(ap);
+    }
+    if (strcmp(pathname, "/dev/tty") == 0) {
+        HANDLE h = CreateFileA("CONOUT$", GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) { errno = ENODEV; return -1; }
+        int fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
+        if (fd < 0) { CloseHandle(h); return fd; }
+        return fd;
+    }
+    return _open(pathname, flags, mode);
+}
+
+/* =================================================================
+ *  1.  TERMIOS  (tcgetattr, tcsetattr, cfmakeraw, tcflush, isatty)
+ *
+ *  Maps between POSIX termios and Windows Console API.
+ *  Reference: Cosmopolitan libc tcgetattr-nt.c / tcsetattr-nt.c
+ * ================================================================= */
+
+/* isatty: check if fd is a console/serial/char device */
+int isatty(int fd) {
+    HANDLE h = f2h(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return 0; }
+    DWORD m;
+    if (GetConsoleMode(h, &m)) return 1;      /* console */
+    DCB dcb;
+    if (GetCommState(h, &dcb)) return 1;       /* serial */
+    if (GetFileType(h) == FILE_TYPE_CHAR) return 1; /* NUL, CON, etc. */
+    errno = ENOTTY;
+    return 0;
+}
+
+int tcgetattr(int fd, struct termios *t) {
+    if (!t) { errno = EFAULT; return -1; }
+    memset(t, 0, sizeof(*t));
+    HANDLE h = f2h(fd);
+    if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; }
+
+    /* sensible defaults */
+    t->c_cflag = CS8 | CREAD;
+    t->c_cc[VMIN] = 1; t->c_cc[VTIME] = 0; t->c_cc[VEOF] = 4;
+
+    DWORD m;
+    if (!GetConsoleMode(h, &m)) {
+        /* not a console — try serial port, then char device */
+        DCB dcb;
+        if (GetCommState(h, &dcb)) return 0;
+        if (GetFileType(h) == FILE_TYPE_CHAR) return 0;
+        errno = ENOTTY;
+        return -1;
+    }
+
+    /* Map Windows console mode flags → termios.
+     * GetConsoleMode return a combined mask; input/output flags use
+     * independent bit positions so we can check both at once. */
+    if (m & ENABLE_LINE_INPUT)       t->c_lflag |= ICANON;
+    if (m & ENABLE_ECHO_INPUT)       t->c_lflag |= ECHO;
+    if (m & ENABLE_PROCESSED_INPUT)  t->c_lflag |= ISIG;
+    if (m & ENABLE_PROCESSED_OUTPUT) t->c_oflag |= OPOST;
+    if (!(m & DISABLE_NEWLINE_AUTO_RETURN)) t->c_oflag |= ONLCR;
+
+    return 0;
+}
+
+int tcsetattr(int fd, int action, const struct termios *t) {
+    if (!t) { errno = EFAULT; return -1; }
+
+    /* Cosmopolitan pattern: ignore fd, use global console handles.
+     * SetConsoleMode must be called separately for input and output
+     * handles — mixing flag types on one handle (e.g. input flags
+     * on CONOUT$) can fail even if GetConsoleMode returns them. */
+    DWORD inmode, outmode;
+    WINBOOL hasInput = GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &inmode);
+    WINBOOL hasOutput = GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &outmode);
+
+    if (!hasInput && !hasOutput) {
+        /* Not a real console environment — just return success */
+        return 0;
+    }
+
+    if (action == TCSAFLUSH && hasInput) {
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+    }
+
+    /* ── Input mode ── */
+    if (hasInput) {
+        inmode &= ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
+                    ENABLE_PROCESSED_INPUT | ENABLE_WINDOW_INPUT |
+                    ENABLE_MOUSE_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT);
+        inmode |= ENABLE_WINDOW_INPUT;
+
+        if (t->c_lflag & ICANON) {
+            inmode |= ENABLE_LINE_INPUT | ENABLE_QUICK_EDIT_MODE;
+        } else {
+            inmode &= ~ENABLE_QUICK_EDIT_MODE;
+        }
+
+        if (t->c_lflag & ECHO) {
+            if (t->c_lflag & ICANON)
+                inmode |= ENABLE_ECHO_INPUT;
+        }
+
+        if (t->c_lflag & ISIG)
+            inmode |= ENABLE_PROCESSED_INPUT;
+
+        inmode |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+        if (!SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), inmode)) { errno = EINVAL; return -1; }
+    }
+
+    /* ── Output mode ── */
+    if (hasOutput) {
+        outmode |= ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        if (!(t->c_oflag & ONLCR))
+            outmode |= DISABLE_NEWLINE_AUTO_RETURN;
+        else
+            outmode &= ~DISABLE_NEWLINE_AUTO_RETURN;
+        if (!SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), outmode)) { errno = EINVAL; return -1; }
+    }
+
+    return 0;
+}
+
 void cfmakeraw(struct termios *t) {
     t->c_iflag &= ~(IGNBRK|BRKINT|PARMRK|ISTRIP|INLCR|IGNCR|ICRNL|IXON);
     t->c_oflag &= ~OPOST;
@@ -168,7 +301,7 @@ int cfsetispeed(struct termios *t, speed_t s) { (void)t; (void)s; return 0; }
 int cfsetospeed(struct termios *t, speed_t s) { (void)t; (void)s; return 0; }
 
 /* =================================================================
- *  2.  FD_SET helpers / SELECT  for console
+ *  2.  FD_SET helpers / SELECT  for console + pipe
  * ================================================================= */
 void FD_ZERO_(fd_set *s) { s->fd_count = 0; }
 void FD_SET_(int fd, fd_set *s) {
@@ -190,20 +323,46 @@ int __port_select(int nfds, fd_set *rfds, fd_set *wfds, fd_set *efds, struct tim
     HANDLE handles[64]; int h2f[64], nh=0, i; DWORD ms;
     (void)nfds; (void)wfds; (void)efds;
     if (rfds) {
+        int i;
+        /* Check terminal resize: on change, _portable_check_resize writes
+         * to the registered resize pipe (registered by termbox2's init). */
+        _portable_check_resize();
         fd_set result; int rc=0; FD_ZERO(&result);
         for (i=0;i<(int)rfds->fd_count;i++) {
             int fd=(int)rfds->fd_array[i]; HANDLE h=f2h(fd);
             if (h==INVALID_HANDLE_VALUE) continue;
-            if (fd==0) { INPUT_RECORD ir; DWORD nr;
-                if (PeekConsoleInputA(h,&ir,1,&nr)&&nr>0) {FD_SET(fd,&result);rc++;continue;} }
+            DWORD ftype = GetFileType(h);
+            /* Console handle: peek for buffered input */
+            if (ftype == FILE_TYPE_CHAR) {
+                INPUT_RECORD ir; DWORD nr;
+                if (PeekConsoleInputA(h, &ir, 1, &nr) && nr>0)
+                    { FD_SET(fd, &result); rc++; continue; }
+            }
+            /* Pipe handle: check if data is already available */
+            if (ftype == FILE_TYPE_PIPE) {
+                DWORD navail = 0;
+                if (PeekNamedPipe(h, NULL, 0, NULL, &navail, NULL) && navail > 0)
+                    { FD_SET(fd, &result); rc++; continue; }
+            }
             handles[nh]=h; h2f[nh]=fd; nh++;
         }
-        if (rc>0) { memcpy(rfds,&result,sizeof(fd_set)); return rc; }
+        if (rc>0) { memcpy(rfds, &result, sizeof(fd_set)); return rc; }
         ms=tv?(DWORD)(tv->tv_sec*1000+tv->tv_usec/1000):INFINITE;
-        if (nh==0) { if (tv&&ms>0) Sleep(ms); FD_ZERO(rfds); return 0; }
-        DWORD ret=WaitForMultipleObjects(nh,handles,FALSE,ms);
-        if (ret>=WAIT_OBJECT_0&&ret<WAIT_OBJECT_0+(DWORD)nh) {
-            int idx=(int)(ret-WAIT_OBJECT_0); FD_ZERO(rfds); FD_SET(h2f[idx],rfds); return 1; }
+        if (nh==0) { if (tv && ms>0) Sleep(ms); FD_ZERO(rfds); return 0; }
+        DWORD ret=WaitForMultipleObjects(nh, handles, FALSE, ms);
+        if (ret>=WAIT_OBJECT_0 && ret<WAIT_OBJECT_0+(DWORD)nh) {
+            int idx=(int)(ret-WAIT_OBJECT_0);
+            /* Guard: for pipe handles, PeekNamedPipe confirms real data.
+             * Without this guard, WaitForMultipleObjects on empty pipes
+             * can spuriously return success on some Windows configs. */
+            HANDLE h = handles[idx];
+            DWORD navail = 0;
+            if (PeekNamedPipe(h, NULL, 0, NULL, &navail, NULL) && navail == 0) {
+                /* Spurious wakeup on empty pipe — treat as timeout */
+                FD_ZERO(rfds);
+                return 0;
+            }
+            FD_ZERO(rfds); FD_SET(h2f[idx],rfds); return 1; }
         if (ret==WAIT_TIMEOUT) { FD_ZERO(rfds); return 0; }
         errno=EINTR; return -1;
     }
@@ -234,18 +393,49 @@ int ioctl(int fd, unsigned long req, ...) {
 
 /* =================================================================
  *  4.  SIGACTION / SIGWINCH
+ *
+ *  SIGWINCH (window resize) is not natively supported on Windows.
+ *  We store the handler but don't wire SetConsoleCtrlHandler to it,
+ *  since that fires on Ctrl+C/close, NOT on resize. For resize
+ *  detection, use ioctl(TIOCGWINSZ) polling or tb_invalidate().
  * ================================================================= */
 #define _SIGWINCH 28
 static void (*_sw_handler)(int)=NULL;
-static BOOL WINAPI _ctrl_h(DWORD t) { (void)t; if (_sw_handler) _sw_handler(_SIGWINCH); return TRUE; }
-/* struct sigaction is defined in portable/signal.h */
+static void (*_int_handler)(int)=NULL;
+
+static BOOL WINAPI _ctrl_h(DWORD t) {
+    switch (t) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+        if (_int_handler && _int_handler != SIG_DFL && _int_handler != SIG_IGN)
+            _int_handler(SIGINT);
+        return TRUE; /* handled */
+    default:
+        return FALSE; /* pass to next handler */
+    }
+}
 
 int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
     if (sig==_SIGWINCH) {
         if (old) { old->sa_handler=_sw_handler; old->sa_flags=0; }
+        if (act) _sw_handler=act->sa_handler;
+        /* SIGWINCH not wired to any Windows event — see comment above */
+        return 0;
+    }
+    if (sig==SIGINT) {
+        void *prev = _int_handler;
+        if (old) { old->sa_handler=_int_handler; old->sa_flags=0; }
         if (act) {
-            _sw_handler=act->sa_handler;
-            SetConsoleCtrlHandler(_ctrl_h, act->sa_handler!=SIG_DFL&&act->sa_handler!=SIG_IGN);
+            _int_handler=act->sa_handler;
+            /* CRT signal() for raise(); SetConsoleCtrlHandler for Ctrl+C */
+            if (act->sa_handler==SIG_DFL||act->sa_handler==SIG_IGN) {
+                signal(sig, act->sa_handler);
+                SetConsoleCtrlHandler(_ctrl_h, FALSE);
+            } else {
+                signal(sig, act->sa_handler);
+                SetConsoleCtrlHandler(_ctrl_h, TRUE);
+            }
+            (void)prev;
         }
         return 0;
     }
@@ -298,10 +488,28 @@ int pthread_join(pthread_t th, void **ret) {
     if (ret) { DWORD r; GetExitCodeThread(th, &r); *ret = (void*)(INT_PTR)r; }
     CloseHandle(th); return 0;
 }
-int pthread_mutex_init(pthread_mutex_t *m, const void *a) { (void)a; InitializeCriticalSection((CRITICAL_SECTION*)m); return 0; }
-int pthread_mutex_lock(pthread_mutex_t *m) { EnterCriticalSection((CRITICAL_SECTION*)m); return 0; }
-int pthread_mutex_unlock(pthread_mutex_t *m) { LeaveCriticalSection((CRITICAL_SECTION*)m); return 0; }
-int pthread_mutex_destroy(pthread_mutex_t *m) { DeleteCriticalSection((CRITICAL_SECTION*)m); return 0; }
+int pthread_mutex_init(pthread_mutex_t *m, const void *a) {
+    (void)a;
+    InitializeCriticalSection((CRITICAL_SECTION*)m);
+    m->dummy[6] = _PTHREAD_MUTEX_MAGIC; /* mark initialized, safely after CRITICAL_SECTION */
+    return 0;
+}
+int pthread_mutex_lock(pthread_mutex_t *m) {
+    /* Lazy init for PTHREAD_MUTEX_INITIALIZER */
+    if (m->dummy[6] != _PTHREAD_MUTEX_MAGIC)
+        pthread_mutex_init(m, NULL);
+    EnterCriticalSection((CRITICAL_SECTION*)m);
+    return 0;
+}
+int pthread_mutex_unlock(pthread_mutex_t *m) {
+    LeaveCriticalSection((CRITICAL_SECTION*)m);
+    return 0;
+}
+int pthread_mutex_destroy(pthread_mutex_t *m) {
+    DeleteCriticalSection((CRITICAL_SECTION*)m);
+    m->dummy[6] = 0; /* clear magic */
+    return 0;
+}
 
 int sem_init(sem_t *s, int p, unsigned v) { (void)p; *s = CreateSemaphoreA(NULL, v, 0x7FFFFFFF, NULL); return *s ? 0 : -1; }
 int sem_wait(sem_t *s) { return WaitForSingleObject(*s, INFINITE)==WAIT_OBJECT_0 ? 0 : -1; }
@@ -336,17 +544,31 @@ int poll(struct pollfd *fds, nfds_t n, int ms) {
     for (nfds_t i=0; i<n; i++) {
         if (fds[i].fd < 0) continue;
         HANDLE h = f2h(fds[i].fd);
-        if (h != INVALID_HANDLE_VALUE && (fds[i].events & POLLIN)) {
-            if (fds[i].fd==0) { INPUT_RECORD ir; DWORD nr;
-                if (PeekConsoleInputA(h,&ir,1,&nr)&&nr>0) { fds[i].revents=POLLIN; ready++; continue; } }
-            handles[nh]=h; h2i[nh]=(int)i; nh++;
+        if (h == INVALID_HANDLE_VALUE || !(fds[i].events & POLLIN)) continue;
+        DWORD ftype = GetFileType(h);
+        if (ftype == FILE_TYPE_CHAR) {
+            INPUT_RECORD ir; DWORD nr;
+            if (PeekConsoleInputA(h, &ir, 1, &nr) && nr>0)
+                { fds[i].revents = POLLIN; ready++; continue; }
         }
+        if (ftype == FILE_TYPE_PIPE) {
+            DWORD navail = 0;
+            if (PeekNamedPipe(h, NULL, 0, NULL, &navail, NULL) && navail > 0)
+                { fds[i].revents = POLLIN; ready++; continue; }
+        }
+        handles[nh]=h; h2i[nh]=(int)i; nh++;
     }
     if (ready>0) return ready;
     if (nh==0) { if (ms>0) Sleep((DWORD)ms); return 0; }
     DWORD ret = WaitForMultipleObjects(nh, handles, FALSE, ms<0?INFINITE:(DWORD)ms);
     if (ret>=WAIT_OBJECT_0 && ret<WAIT_OBJECT_0+(DWORD)nh) {
-        int idx=h2i[ret-WAIT_OBJECT_0]; fds[idx].revents=POLLIN; return 1; }
+        int idx=h2i[ret-WAIT_OBJECT_0];
+        /* Guard: for pipe handles, confirm real data (avoid spurious wakeup) */
+        HANDLE h = handles[ret-WAIT_OBJECT_0];
+        DWORD navail = 0;
+        if (PeekNamedPipe(h, NULL, 0, NULL, &navail, NULL) && navail == 0)
+            return 0;
+        fds[idx].revents=POLLIN; return 1; }
     if (ret==WAIT_TIMEOUT) return 0;
     errno=EINTR; return -1;
 }
@@ -376,11 +598,37 @@ void globfree(glob_t *g) {
 }
 
 /* =================================================================
- *  10.  UNISTD  (getpid, usleep, getline, getopt, pread, pwrite, fsync)
+ *  10.  UNISTD  (getpid, usleep, getline, getopt, pread, pwrite, fsync, pipe)
  * ================================================================= */
 int getpid(void) { return (int)GetCurrentProcessId(); }
 unsigned int sleep(unsigned int s) { Sleep(s*1000); return 0; }
 int usleep(unsigned int us) { Sleep(us/1000 + (us%1000?1:0)); return 0; }
+
+/* pipe: Windows CreatePipe → CRT file descriptors.
+ * Also works with select() via f2h → WaitForMultipleObjects. */
+int pipe(int pipefd[2]) {
+    HANDLE hRead, hWrite;
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+        errno = EMFILE;
+        return -1;
+    }
+    pipefd[0] = _open_osfhandle((intptr_t)hRead, _O_RDONLY | _O_BINARY);
+    if (pipefd[0] == -1) {
+        CloseHandle(hRead); CloseHandle(hWrite);
+        errno = EMFILE;
+        return -1;
+    }
+    pipefd[1] = _open_osfhandle((intptr_t)hWrite, _O_WRONLY | _O_BINARY);
+    if (pipefd[1] == -1) {
+        int e = errno;
+        close(pipefd[0]);
+        CloseHandle(hWrite);
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
 
 ssize_t getline(char **p, size_t *n, FILE *stream) {
     if (!p || !n || !stream) { errno=EINVAL; return -1; }
@@ -424,18 +672,39 @@ int fsync(int fd) {
 char *optarg = NULL; int optind = 1, opterr = 1, optopt = 0;
 int getopt(int argc, char *const argv[], const char *os) {
     static int pos = 0;
-    if (optind >= argc || !argv[optind] || argv[optind][0]!='-' || argv[optind][1]=='\0') return -1;
-    if (!strcmp(argv[optind],"--")) { optind++; return -1; }
-    char c = argv[optind][++pos];
-    if (!c) { optind++; pos=0; return -1; }
-    const char *p = strchr(os, c);
-    if (!p) { optopt = c; if (opterr) fprintf(stderr,"%s: illegal option -- %c\n", argv[0], c); return '?'; }
-    if (p[1]==':') {
-        if (argv[optind][pos+1]) { optarg = argv[optind]+pos+1; }
-        else { optind++; if (optind>=argc) { optopt=c; if (opterr) fprintf(stderr,"%s: option requires argument -- %c\n",argv[0],c); return '?'; } optarg=argv[optind]; }
-        optind++; pos=0;
+    for (;;) {
+        if (optind >= argc || !argv[optind] || argv[optind][0] != '-' || argv[optind][1] == '\0') {
+            pos = 0; return -1;
+        }
+        if (strcmp(argv[optind], "--") == 0) {
+            optind++; pos = 0; return -1;
+        }
+        if (pos == 0) pos = 1;
+        char c = argv[optind][pos];
+        if (c == '\0') { optind++; pos = 0; continue; }
+        pos++;
+        const char *p = strchr(os, c);
+        if (!p) {
+            optopt = c;
+            if (opterr) fprintf(stderr,"%s: illegal option -- %c\n", argv[0], c);
+            return '?';
+        }
+        if (p[1] == ':') {
+            if (argv[optind][pos]) {
+                optarg = (char*)(argv[optind] + pos);
+            } else {
+                optind++;
+                if (optind >= argc) {
+                    optopt = c;
+                    if (opterr) fprintf(stderr,"%s: option requires argument -- %c\n", argv[0], c);
+                    return '?';
+                }
+                optarg = argv[optind];
+            }
+            optind++; pos = 0;
+        }
+        return c;
     }
-    return c;
 }
 
 /* =================================================================
@@ -518,7 +787,6 @@ int scandir(const char *dir, struct dirent ***nl,
 /* =================================================================
  *  14.  GETTIMEOFDAY
  * ================================================================= */
-#ifndef _GETTIMEOFDAY_DEFINED
 int gettimeofday(struct timeval *__restrict__ tv, void *__restrict__ tz) {
     (void)tz;
     if (!tv) return 0;
@@ -531,7 +799,6 @@ int gettimeofday(struct timeval *__restrict__ tv, void *__restrict__ tz) {
     tv->tv_usec = (long)(((now.QuadPart % freq.QuadPart) * 1000000) / freq.QuadPart);
     return 0;
 }
-#endif
 
 /* =================================================================
  *  15.  STUBS — fork, exec, epoll (print warnings)
@@ -575,8 +842,6 @@ int mkstemp(char *templ) {
 }
 
 int posix_memalign(void **memptr, size_t alignment, size_t size) {
-    /* _aligned_malloc: must use _aligned_free(), NOT free().
-     * Use posix_memalign_free(p) macro from stdlib_ext.h. */
     if (alignment < sizeof(void*)) alignment = sizeof(void*);
     if (alignment & (alignment-1)) return EINVAL;
     *memptr = _aligned_malloc(size, alignment);
@@ -595,7 +860,15 @@ void srandom(unsigned int seed) { _rng_state = seed; }
  *  17.  TIME extensions (nanosleep, clock_gettime)
  *  NOTE: skip for embedded GCC build — MinGW winpthread provides these
  * ================================================================= */
-#ifndef TCC_PORTABLE_EMBEDDED
+#ifndef _STRUCT_TIMESPEC
+#if !defined(_TIMESPEC_DEFINED) && !defined(STRUCT_TIMESPEC) && !defined(_TIMESPEC_)
+struct timespec {
+    long tv_sec;
+    long tv_nsec;
+};
+#endif
+#endif
+#if !defined(__MINGW32__) && !defined(__MINGW64__) && !defined(TCC_PORTABLE_EMBEDDED)
 int nanosleep(const struct timespec *req, struct timespec *rem) {
     if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
     DWORD ms = (DWORD)(req->tv_sec * 1000 + req->tv_nsec / 1000000);
@@ -672,7 +945,6 @@ int link(const char *oldpath, const char *newpath) {
 }
 int chown(const char *pathname, unsigned int owner, unsigned int group) {
     (void)pathname; (void)owner; (void)group;
-    /* chown is meaningless on Windows */
     return 0;
 }
 
@@ -681,7 +953,6 @@ int chown(const char *pathname, unsigned int owner, unsigned int group) {
  * ================================================================= */
 void openlog(const char *ident, int option, int facility) {
     (void)ident; (void)option; (void)facility;
-    /* no-op on Windows */
 }
 void syslog(int priority, const char *format, ...) {
     (void)priority;
