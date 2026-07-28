@@ -37,7 +37,7 @@ int link(const char *oldpath, const char *newpath);
 int chown(const char *pathname, unsigned int owner, unsigned int group);
 
 /* Stubs (not supported on Windows) */
-#ifndef pid_t
+#if !defined(pid_t) && !defined(_PID_T_)
 typedef int pid_t;
 #endif
 pid_t fork(void);
