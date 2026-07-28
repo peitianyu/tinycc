@@ -122,3 +122,5 @@ lib/ws2_32.def
 include/sys/time.h
 include/sys/types.h
 include/sys/unistd.h
+
+examples/
