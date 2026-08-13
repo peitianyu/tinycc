@@ -891,8 +891,60 @@ int asprintf(char **sp, const char *fmt, ...) {
 }
 
 /* =================================================================
- *  13.  DIRENT extensions (scandir, alphasort)
+ *  13.  DIRENT (opendir/readdir/closedir/rewinddir + scandir/alphasort)
  * ================================================================= */
+
+/* DIR 实现（匹配 include/dirent.h 的 portable 布局：d_name 定长） */
+typedef struct _DIR {
+    HANDLE hFind;
+    WIN32_FIND_DATAA data;
+    struct dirent ent;
+    int first;
+    char path[1024];
+} DIR;
+
+DIR *opendir(const char *name) {
+    if (!name) { errno = ENOENT; return NULL; }
+    DIR *d = (DIR*)calloc(1, sizeof(DIR));
+    if (!d) { errno = ENOMEM; return NULL; }
+    char pat[2048];
+    _snprintf(pat, sizeof(pat), "%s\\*", name);
+    strncpy(d->path, pat, sizeof(d->path) - 1);
+    d->path[sizeof(d->path) - 1] = '\0';
+    d->hFind = FindFirstFileA(pat, &d->data);
+    if (d->hFind == INVALID_HANDLE_VALUE) {
+        free(d); errno = ENOENT; return NULL;
+    }
+    d->first = 1;
+    return d;
+}
+
+struct dirent *readdir(DIR *d) {
+    if (!d) return NULL;
+    if (d->first) {
+        d->first = 0;
+    } else {
+        if (!FindNextFileA(d->hFind, &d->data)) return NULL;
+    }
+    strncpy(d->ent.d_name, d->data.cFileName, sizeof(d->ent.d_name) - 1);
+    d->ent.d_name[sizeof(d->ent.d_name) - 1] = '\0';
+    return &d->ent;
+}
+
+int closedir(DIR *d) {
+    if (!d) return -1;
+    if (d->hFind != INVALID_HANDLE_VALUE) FindClose(d->hFind);
+    free(d);
+    return 0;
+}
+
+void rewinddir(DIR *d) {
+    if (!d) return;
+    FindClose(d->hFind);
+    d->hFind = FindFirstFileA(d->path, &d->data);
+    d->first = 1;
+}
+
 int alphasort(const struct dirent **a, const struct dirent **b) {
     return strcmp((*a)->d_name, (*b)->d_name);
 }
@@ -1102,5 +1154,71 @@ void syslog(int priority, const char *format, ...) {
     va_end(ap);
 }
 void closelog(void) { /* no-op */ }
+
+/* =================================================================
+ *  20.  STAT/MKDIR POSIX compat
+ * ================================================================= */
+
+/* POSIX 双参 mkdir（Windows _mkdir 是单参，mode 忽略） */
+int mkdir(const char *path, unsigned mode) {
+    (void)mode;
+    return _mkdir(path);
+}
+
+/* lstat: Windows 无 POSIX symlink 语义，等同 stat */
+int lstat(const char *path, struct stat *buf) {
+    return stat(path, buf);
+}
+
+/* =================================================================
+ *  21.  ENCODING — port_to_utf8
+ * =================================================================
+ * 把本地编码字符串转 UTF-8（自动检测）：合法 UTF-8 直通，
+ * 否则按系统本地编码（Windows: CP_ACP/GBK；Linux: 假设 UTF-8）转换。
+ * 返回 malloc 字符串（直通时返回副本）；调用者 free。 */
+
+static int port_is_valid_utf8(const char *s) {
+    const unsigned char *p = (const unsigned char*)s;
+    while (*p) {
+        if (*p < 0x80) { p++; continue; }
+        int n = 0;
+        if ((*p & 0xE0) == 0xC0) n = 1;
+        else if ((*p & 0xF0) == 0xE0) n = 2;
+        else if ((*p & 0xF8) == 0xF0) n = 3;
+        else return 0;
+        for (int i = 1; i <= n; i++) {
+            if ((p[i] & 0xC0) != 0x80) return 0;
+        }
+        p += n + 1;
+    }
+    return 1;
+}
+
+char *port_to_utf8(const char *s) {
+    if (!s) return NULL;
+    if (port_is_valid_utf8(s)) {
+        size_t n = strlen(s) + 1;
+        char *out = (char*)malloc(n);
+        if (out) memcpy(out, s, n);
+        return out;
+    }
+#ifdef _WIN32
+    {
+        int wlen = MultiByteToWideChar(CP_ACP, 0, s, -1, NULL, 0);
+        if (wlen <= 0) return _strdup(s);
+        wchar_t *w = (wchar_t*)malloc((size_t)wlen * sizeof(wchar_t));
+        if (!w) return _strdup(s);
+        MultiByteToWideChar(CP_ACP, 0, s, -1, w, wlen);
+        int ulen = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+        char *out = (char*)malloc((size_t)ulen);
+        if (out) WideCharToMultiByte(CP_UTF8, 0, w, -1, out, ulen, NULL, NULL);
+        free(w);
+        return out ? out : _strdup(s);
+    }
+#else
+    /* Linux：假定 locale 已 UTF-8，直通（现代系统默认） */
+    return _strdup(s);
+#endif
+}
 
 #endif /* NO_PORTABLE_POLYFILL */
