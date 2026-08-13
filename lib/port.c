@@ -628,6 +628,10 @@ int pthread_join(pthread_t th, void **ret) {
     if (ret) { DWORD r; GetExitCodeThread(th, &r); *ret = (void*)(INT_PTR)r; }
     CloseHandle(th); return 0;
 }
+int pthread_detach(pthread_t th) {
+    /* Windows：detach = 释放句柄，线程自行回收 */
+    CloseHandle(th); return 0;
+}
 int pthread_mutex_init(pthread_mutex_t *m, const void *a) {
     (void)a;
     InitializeCriticalSection((CRITICAL_SECTION*)m);
@@ -858,6 +862,18 @@ char *strndup(const char *s, size_t n) {
 char *strsep(char **sp, const char *delim) {
     if(!sp||!*sp)return NULL; char *s=*sp,*e=s+strcspn(s,delim);
     if(*e) *e++='\0'; else e=NULL; *sp=e; return s;
+}
+/* POSIX strtok_r — 线程安全版 strtok (与 include/string.h 内联版同语义) */
+char *strtok_r(char *str, const char *delim, char **saveptr) {
+    if (!str) str = *saveptr;
+    if (!str) return NULL;
+    str += strspn(str, delim);
+    if (!*str) { *saveptr = NULL; return NULL; }
+    char *tok = str;
+    char *end = strpbrk(tok, delim);
+    if (end) { *end = '\0'; *saveptr = end + 1; }
+    else *saveptr = NULL;
+    return tok;
 }
 void *memrchr(const void *s, int c, size_t n) {
     const unsigned char *p=(const unsigned char*)s; while(n--) if(p[n]==(unsigned char)c) return (void*)(p+n);
