@@ -1221,4 +1221,15 @@ char *port_to_utf8(const char *s) {
 #endif
 }
 
+/* 控制台输出切 UTF-8（Windows: SetConsoleOutputCP(65001)；Linux: no-op）。
+ * 由应用在启动时调用，避免 UTF-8 输出在 GBK 控制台乱码。 */
+void port_set_console_utf8(void) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#else
+    /* no-op：POSIX 终端默认 UTF-8 */
+#endif
+}
+
 #endif /* NO_PORTABLE_POLYFILL */
