@@ -427,3 +427,13 @@ extern FILE (*_imp___iob)[];    /* A pointer to an array of FILE */
 #include <sec_api/stdio_s.h>
 
 #endif
+
+/* === portable additions: POSIX asprintf/vasprintf === */
+#ifdef __cplusplus
+extern "C" {
+#endif
+int asprintf(char **strp, const char *fmt, ...);
+int vasprintf(char **strp, const char *fmt, va_list ap);
+#ifdef __cplusplus
+}
+#endif

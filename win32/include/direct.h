@@ -56,7 +56,7 @@ extern "C" {
 
   char *__cdecl getcwd(char *_DstBuf,int _SizeInBytes);
   int __cdecl chdir(const char *_Path);
-  int __cdecl mkdir(const char *_Path);
+  int __cdecl mkdir(const char *_Path, unsigned _Mode);   /* POSIX 双参版 (portable): 实现见 lib/port.c */
   int __cdecl rmdir(const char *_Path);
 #endif
 

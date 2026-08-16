@@ -1,63 +1,72 @@
-/**
- * This file has no copyright assigned and is placed in the Public Domain.
- * This file is part of the w64 mingw-runtime package.
- * No warranty is given; refer to the file DISCLAIMER within this package.
+/* portable/signal.h — POSIX-compatible signal.h for Windows
+ * Include with: -Iportable
+ * Usage: #include <signal.h>  (standard, unchanged — our header shadows system)
+ *
+ * Provides the same symbols as MSVCRT's <signal.h> plus POSIX extensions:
+ * SIGWINCH, struct sigaction, sigaction().
+ *
+ * When compiled with -Iportable, this file is found BEFORE the toolchain's
+ * <signal.h>. It provides all necessary symbols so the real one isn't needed.
  */
-#ifndef _INC_SIGNAL
-#define _INC_SIGNAL
 
-#include <_mingw.h>
+#ifndef _PORTABLE_SIGNAL_H
+#define _PORTABLE_SIGNAL_H
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#ifndef _SIG_ATOMIC_T_DEFINED
-#define _SIG_ATOMIC_T_DEFINED
-  typedef int sig_atomic_t;
-#endif
+/* ─── Base types and constants (MSVCRT-compatible) ─── */
+
+typedef int sig_atomic_t;
 
 #define NSIG 23
 
-#define	SIGHUP	1	/* hangup */
-#define SIGINT 2
-#define	SIGQUIT	3	/* quit */
-#define SIGILL 4
-#define	SIGTRAP	5	/* trace trap (not reset when caught) */
-#define	SIGIOT	6	/* IOT instruction */
-#define	SIGABRT 6	/* used by abort, replace SIGIOT in the future */
-#define	SIGEMT	7	/* EMT instruction */
-#define SIGFPE 8
-#define	SIGKILL	9	/* kill (cannot be caught or ignored) */
-#define	SIGBUS	10	/* bus error */
-#define SIGSEGV 11
-#define	SIGSYS	12	/* bad argument to system call */
-#define	SIGPIPE	13	/* write on a pipe with no one to read it */
-#ifdef __USE_MINGW_ALARM
-#define	SIGALRM	14	/* alarm clock */
-#endif
-#define SIGTERM 15
-#define SIGBREAK 21
-#define SIGABRT2 22
+#define SIGHUP    1
+#define SIGINT    2
+#define SIGQUIT   3
+#define SIGILL    4
+#define SIGTRAP   5
+#define SIGIOT    6
+#define SIGABRT   6
+#define SIGEMT    7
+#define SIGFPE    8
+#define SIGKILL   9
+#define SIGBUS    10
+#define SIGSEGV   11
+#define SIGSYS    12
+#define SIGPIPE   13
+#define SIGALRM   14
+#define SIGTERM   15
+#define SIGBREAK  21
+#define SIGABRT2  22
 
-#define SIGABRT_COMPAT 6
+typedef void (*__p_sig_fn_t)(int);
 
-  typedef	void (*__p_sig_fn_t)(int);
+#define SIG_DFL ((__p_sig_fn_t)0)
+#define SIG_IGN ((__p_sig_fn_t)1)
+#define SIG_ERR ((__p_sig_fn_t)-1)
+#define SIG_GET ((__p_sig_fn_t)2)
+#define SIG_SGE ((__p_sig_fn_t)3)
+#define SIG_ACK ((__p_sig_fn_t)4)
 
-#define SIG_DFL (__p_sig_fn_t)0
-#define SIG_IGN (__p_sig_fn_t)1
-#define SIG_GET (__p_sig_fn_t)2
-#define SIG_SGE (__p_sig_fn_t)3
-#define SIG_ACK (__p_sig_fn_t)4
-#define SIG_ERR (__p_sig_fn_t)-1
+__p_sig_fn_t signal(int _SigNum, __p_sig_fn_t _Func);
+int raise(int _SigNum);
 
-  extern void **__cdecl __pxcptinfoptrs(void);
-#define _pxcptinfoptrs (*__pxcptinfoptrs())
+/* ─── POSIX extensions (normally missing from MSVCRT) ─── */
 
-  __p_sig_fn_t __cdecl signal(int _SigNum,__p_sig_fn_t _Func);
-  int __cdecl raise(int _SigNum);
+#define SIGWINCH 28
+
+struct sigaction {
+    void (*sa_handler)(int);
+    int   sa_flags;
+};
+#define SA_RESTART 0x10000000
+
+int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
 
 #ifdef __cplusplus
 }
 #endif
+
 #endif

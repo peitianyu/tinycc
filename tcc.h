@@ -410,7 +410,8 @@ extern long double strtold (const char *__nptr, char **__endptr);
 #define addr_t ElfW(Addr)
 #define ElfSym ElfW(Sym)
 
-#if PTR_SIZE == 8 && !defined TCC_TARGET_PE
+/* midipix: POSIX 语义要求 long = 8 字节 (musl x86_64), 即使 PE 目标 */
+#if PTR_SIZE == 8
 # define LONG_SIZE 8
 #else
 # define LONG_SIZE 4
