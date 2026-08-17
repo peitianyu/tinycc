@@ -34,6 +34,7 @@ typedef struct { void *dummy[7]; } pthread_mutex_t;
 int pthread_create(pthread_t *thread, const void *attr,
                    void *(*start_routine)(void*), void *arg);
 int pthread_join(pthread_t thread, void **retval);
+int pthread_detach(pthread_t thread);
 int pthread_mutex_init(pthread_mutex_t *mutex, const void *attr);
 int pthread_mutex_lock(pthread_mutex_t *mutex);
 int pthread_mutex_unlock(pthread_mutex_t *mutex);
