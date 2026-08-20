@@ -1198,12 +1198,21 @@ static int port_is_valid_utf8(const char *s) {
     while (*p) {
         if (*p < 0x80) { p++; continue; }
         int n = 0;
-        if ((*p & 0xE0) == 0xC0) n = 1;
-        else if ((*p & 0xF0) == 0xE0) n = 2;
-        else if ((*p & 0xF8) == 0xF0) n = 3;
+        unsigned char c = *p;
+        if (c >= 0xC2 && c <= 0xDF) n = 1;      /* 2 字节（排除 0xC0/0xC1 过度编码） */
+        else if (c >= 0xE0 && c <= 0xEF) n = 2; /* 3 字节 */
+        else if (c >= 0xF0 && c <= 0xF4) n = 3; /* 4 字节（排除 0xF5..0xFF 超范围） */
         else return 0;
         for (int i = 1; i <= n; i++) {
             if ((p[i] & 0xC0) != 0x80) return 0;
+        }
+        /* 下限/上限检查：拒绝过度编码、UTF-16 代理区、超出 U+10FFFF */
+        if (n == 2) {
+            if (c == 0xE0 && p[1] < 0xA0) return 0;   /* 3 字节过度编码 */
+            if (c == 0xED && p[1] >= 0xA0) return 0;  /* 代理区 D800-DFFF */
+        } else if (n == 3) {
+            if (c == 0xF0 && p[1] < 0x90) return 0;   /* 4 字节过度编码 */
+            if (c == 0xF4 && p[1] > 0x8F) return 0;   /* 超出 U+10FFFF */
         }
         p += n + 1;
     }

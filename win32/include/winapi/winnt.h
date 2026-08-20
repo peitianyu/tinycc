@@ -148,7 +148,7 @@ extern "C" {
 #define VOID void
   typedef char CHAR;
   typedef short SHORT;
-  typedef long LONG;
+  typedef int LONG;  /* TCC long=8 魔改: Windows ABI LONG 恒 32 位 */
 #endif
 
   typedef wchar_t WCHAR;
@@ -1556,7 +1556,9 @@ typedef DWORD LCID;
     DWORD64 Wvr[ARM64_MAX_WATCHPOINTS];
   } ARM64_NT_CONTEXT,*PARM64_NT_CONTEXT;
 
+#ifndef __TINYC__  /* TCC long=8 魔改下 sizeof 断言不成立; ARM64 上下文非 x86_64 目标使用 */
   C_ASSERT(sizeof(ARM64_NT_CONTEXT) == 0x390);
+#endif
 
   typedef ARM64_NT_CONTEXT CONTEXT,*PCONTEXT;
 

@@ -20,7 +20,8 @@ extern "C" {
 
 #ifndef BASETYPES
 #define BASETYPES
-  typedef unsigned long ULONG;
+  /* TCC long=8 魔改: Windows ABI 恒 32 位, 与编译器 long 大小无关 */
+  typedef unsigned int ULONG;
   typedef ULONG *PULONG;
   typedef unsigned short USHORT;
   typedef USHORT *PUSHORT;
@@ -91,7 +92,7 @@ extern "C" {
 #define CONST const
 #endif
 
-  typedef unsigned long DWORD;
+  typedef unsigned int DWORD;
   typedef int WINBOOL;
 #define BOOL WINBOOL
   typedef unsigned char BYTE;

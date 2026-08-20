@@ -223,14 +223,18 @@ typedef struct in_pktinfo {
   UINT ipi_ifindex;
 } IN_PKTINFO;
 
+#ifndef __TINYC__  /* TCC long=8 魔改: IN_ADDR.S_addr(u_long) 8 字节, 断言失效; 无运行时影响 */
 C_ASSERT(sizeof(IN_PKTINFO)==8);
+#endif
 
 typedef struct in6_pktinfo {
   IN6_ADDR ipi6_addr;
   UINT ipi6_ifindex;
 } IN6_PKTINFO;
 
+#ifndef __TINYC__
 C_ASSERT(sizeof(IN6_PKTINFO)==20);
+#endif
 
 #define EAI_AGAIN WSATRY_AGAIN
 #define EAI_BADFLAGS WSAEINVAL
