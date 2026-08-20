@@ -300,7 +300,7 @@ _CRTIMP char* __cdecl _getcwd (char*, int);
 #ifndef _UWIN
   int __cdecl chdir (const char *);
   char *__cdecl getcwd (char *, int);
-  int __cdecl mkdir (const char *, unsigned);   /* POSIX 双参版 (portable) */
+  int __cdecl mkdir (const char *);
   char *__cdecl mktemp(char *);
   int __cdecl rmdir (const char*);
   int __cdecl chmod (const char *, int);

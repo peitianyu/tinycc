@@ -81,14 +81,6 @@ extern "C" {
   _CONST_RETURN char *__cdecl strstr(const char *_Str,const char *_SubStr);
   char *__cdecl strtok(char *_Str,const char *_Delim);
   _CRTIMP char *__cdecl _strupr(char *_String);
-#ifndef NO_OLDNAMES
-  /* POSIX strtok_r — 线程安全版 strtok, 实现见 lib/port.c (tcc 默认链接) */
-  char *__cdecl strtok_r(char *_Str,const char *_Delim,char **_SavePtr);
-  /* POSIX strcasestr — 大小写不敏感子串查找, 实现见 lib/port.c */
-  char *__cdecl strcasestr(const char *_Hay,const char *_Ndl);
-  /* POSIX strerror_r — 线程安全 strerror, 实现见 lib/port.c */
-  int __cdecl strerror_r(int _En, char *_Buf, size_t _Blen);
-#endif
   _CRTIMP char *_strupr_l(char *_String,_locale_t _Locale);
   size_t __cdecl strxfrm(char *_Dst,const char *_Src,size_t _MaxCount);
   _CRTIMP size_t __cdecl _strxfrm_l(char *_Dst,const char *_Src,size_t _MaxCount,_locale_t _Locale);

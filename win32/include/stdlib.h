@@ -604,19 +604,3 @@ extern wchar_t **_wenviron;
 #include <malloc.h>
 
 #endif
-
-/* === portable additions: POSIX stdlib extensions === */
-#ifdef __cplusplus
-extern "C" {
-#endif
-int    setenv(const char *name, const char *value, int overwrite);
-int    unsetenv(const char *name);
-char  *realpath(const char *path, char *resolved);
-int    mkstemp(char *templ);
-int    posix_memalign(void **memptr, size_t alignment, size_t size);
-void   posix_memalign_free(void *p);
-long   random(void);
-void   srandom(unsigned int seed);
-#ifdef __cplusplus
-}
-#endif
